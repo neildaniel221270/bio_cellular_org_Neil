@@ -1,5 +1,5 @@
 """
-Convert the tab-separated cBioPortal files in a folder (e.g. brca_tcga_pan_can_atlas_2018)
+Convert the tab-separated cBioPortal files in a folder (e.g. brca_metabric)
 into comma-separated .csv files.
 
 - Lines starting with '#' (cBioPortal metadata rows, MAF "#version" lines)
@@ -9,7 +9,7 @@ into comma-separated .csv files.
 
 Usage:
     python text_to_csv.py                          # converts the default folder below
-    python text_to_csv.py "path/to/brca_tcga_pan_can_atlas_2018"
+    python text_to_csv.py "path/to/brca_metabric"
     python text_to_csv.py data_clinical_patient.txt data_cna_hg19.seg
     python text_to_csv.py --keep-comments ...      # keep the '#' metadata rows
 """
@@ -18,7 +18,7 @@ import csv
 import sys
 from pathlib import Path
 
-DEFAULT_FOLDER = Path(__file__).resolve().parent / "brca_tcga_pan_can_atlas_2018"
+DEFAULT_FOLDER = Path(__file__).resolve().parent / "brca_metabric"
 EXTENSIONS = {".txt", ".seg", ".tsv", ".maf"}
 
 # Some files (e.g. data_mutations.txt) have very long fields

@@ -1,0 +1,375 @@
+---
+title: "01 - Dataset preparation: ERBB2-amplified vs non-amplified breast tumours"
+author: "Neil"
+date: "`r Sys.Date()`"
+output: html_notebook
+---
+
+<!--
+DRAFT generated with AI assistance (coding-assistant mode). Read every chunk,
+rewrite the logic/comments in your own words where needed, and declare it in
+the GenAI declaration (component 3, collaborative mode).
+-->
+
+# Purpose
+
+This notebook is the first step of the Assignment 2 workflow. It:
+
+1. Imports the three TCGA BRCA PanCancer Atlas 2018 files required by the brief
+   (`data_mrna_seq_v2_rsem.txt`, `data_clinical_patient.txt`, `data_cna.txt`).
+2. Matches sample and patient identifiers across the three files.
+3. Builds sample metadata, classifying tumours as **ERBB2-amplified** (ERBB2 CNA > 0)
+   or **non-amplified** (ERBB2 CNA <= 0), as specified in the brief.
+4. Does the same for the METABRIC validation cohort (microarray expression,
+   clinical data and CNA), so later notebooks can validate findings.
+5. Saves matched expression matrices and metadata to `processed_data/` for the
+   downstream notebooks (02 DESeq2 + enrichment, 03 VST/PCA/heatmap,
+   04 LASSO Cox, 05 METABRIC validation).
+
+**Where to put this file.** Save it in the root of the repository
+(`bio_cellular_org_Neil/`), next to the `brca_tcga_pan_can_atlas_2018/` and
+`brca_metabric/` folders. All paths below are relative to that root, so no file
+paths are hard-coded.
+
+```{r setup}
+# Make every chunk run from the folder that contains this .Rmd (the repo root),
+# so the relative paths below work on any computer.
+knitr::opts_knit$set(root.dir = getwd())
+
+tcga_dir     = "brca_tcga_pan_can_atlas_2018"
+metabric_dir = "brca_metabric"
+out_dir      = "processed_data"   # matched matrices + metadata (git-ignored, large)
+table_dir    = file.path("results", "tables")
+fig_dir      = file.path("results", "figures")
+
+for (d in c(out_dir, table_dir, fig_dir)) dir.create(d, showWarnings = FALSE, recursive = TRUE)
+
+# Stop early with a clear message if the data folders are missing.
+stopifnot(dir.exists(tcga_dir), dir.exists(metabric_dir))
+```
+
+# Part A - TCGA BRCA PanCancer Atlas 2018 (discovery cohort)
+
+## A1. Read the clinical patient file
+
+cBioPortal clinical files start with **4 metadata rows** that begin with `#`
+(display name, description, data type, priority). The 5th line holds the real
+column names (`PATIENT_ID`, `OS_STATUS`, ...). We skip the 4 metadata rows so
+the 5th line becomes the header. (In the practicals we read the file and then
+removed the first rows; `skip = 4` does the same thing in one step.)
+
+```{r read-clinical}
+data_patient = read.delim(file.path(tcga_dir, "data_clinical_patient.txt"),
+                          skip = 4, stringsAsFactors = FALSE, check.names = FALSE)
+dim(data_patient)
+head(data_patient[, c("PATIENT_ID", "SUBTYPE", "AGE", "OS_STATUS", "OS_MONTHS")])
+```
+
+## A2. Read the RNA-seq file
+
+Columns 1 and 2 are `Hugo_Symbol` and `Entrez_Gene_Id`; every other column is
+a sample barcode (e.g. `TCGA-3C-AAAU-01`). `check.names = FALSE` keeps the
+dashes in the barcodes so they match the clinical and CNA files directly
+(otherwise R turns `-` into `.`, which is why the practicals used `gsub`).
+
+```{r read-rnaseq}
+data_rnaseq = read.delim(file.path(tcga_dir, "data_mrna_seq_v2_rsem.txt"),
+                         stringsAsFactors = FALSE, check.names = FALSE)
+dim(data_rnaseq)   # genes x (2 annotation columns + samples)
+data_rnaseq[1:3, 1:5]
+```
+
+## A3. Read the copy-number alteration (CNA) file
+
+`data_cna.txt` holds **GISTIC 2.0 discrete calls** per gene and sample:
+-2 = deep deletion, -1 = shallow deletion, 0 = diploid, 1 = gain,
+2 = high-level amplification.
+
+```{r read-cna}
+data_cna = read.delim(file.path(tcga_dir, "data_cna.txt"),
+                      stringsAsFactors = FALSE, check.names = FALSE)
+dim(data_cna)
+data_cna[1:3, 1:5]
+```
+
+## A4. Clean the expression matrix
+
+* Remove genes with a missing or empty Hugo symbol (they cannot be used for
+  enrichment by symbol).
+* Some symbols appear more than once. We keep the row with the highest mean
+  expression for each symbol so that gene names are unique row names.
+* RSEM values are not integers. DESeq2 needs integer counts, so (as in
+  Practical 2) we round them, replace `NA` with 0 and set negative values to 0.
+
+```{r clean-expression}
+# Drop rows without a gene symbol
+has_symbol  = !is.na(data_rnaseq$Hugo_Symbol) & data_rnaseq$Hugo_Symbol != ""
+data_rnaseq = data_rnaseq[has_symbol, ]
+
+# Expression values only (drop the two annotation columns)
+assay_all = as.matrix(data_rnaseq[, -c(1, 2)])
+
+# Keep one row per gene symbol: the one with the highest mean expression
+row_means = rowMeans(assay_all, na.rm = TRUE)
+ord       = order(row_means, decreasing = TRUE)
+keep_row  = ord[!duplicated(data_rnaseq$Hugo_Symbol[ord])]
+keep_row  = sort(keep_row)
+
+assay_all = assay_all[keep_row, ]
+rownames(assay_all) = data_rnaseq$Hugo_Symbol[keep_row]
+
+# Lookup table symbol -> Entrez ID (needed later for KEGG / Reactome)
+gene_annotation = data.frame(SYMBOL   = data_rnaseq$Hugo_Symbol[keep_row],
+                             ENTREZID = as.character(data_rnaseq$Entrez_Gene_Id[keep_row]))
+
+# Make integer, non-negative counts for DESeq2
+assay_all[is.na(assay_all)] = 0
+assay_all[assay_all < 0]    = 0
+assay_all = round(assay_all)
+storage.mode(assay_all) = "integer"
+
+cat("Genes removed for missing symbol:", sum(!has_symbol), "\n")
+cat("Genes after removing duplicates:", nrow(assay_all), "\n")
+```
+
+## A5. Match samples and patients across the three files
+
+TCGA barcodes: the first 12 characters identify the **patient**
+(`TCGA-3C-AAAU`) and characters 14-15 identify the **sample type**
+(`01` = primary solid tumour, `06` = metastasis, `11` = normal tissue).
+
+We keep only primary tumours (`01`) so that each patient contributes one
+tumour sample, then keep the samples that are present in **all three** files.
+
+```{r match-ids}
+rna_samples = colnames(assay_all)
+cna_samples = colnames(data_cna)[-c(1, 2)]
+
+sample_type = substr(rna_samples, 14, 15)
+table(sample_type)          # how many of each sample type are in the RNA file
+
+primary_rna = rna_samples[sample_type == "01"]
+
+# Samples present in both RNA-seq and CNA files
+common_samples = intersect(primary_rna, cna_samples)
+
+# ...and whose patient is in the clinical file
+patient_of_sample = substr(common_samples, 1, 12)
+common_samples    = common_samples[patient_of_sample %in% data_patient$PATIENT_ID]
+
+# Guard: one sample per patient
+stopifnot(!any(duplicated(substr(common_samples, 1, 12))))
+
+cat("RNA-seq samples:            ", length(rna_samples), "\n")
+cat("CNA samples:                ", length(cna_samples), "\n")
+cat("Clinical patients:          ", nrow(data_patient), "\n")
+cat("Primary tumours in all three:", length(common_samples), "\n")
+```
+
+## A6. Build the sample metadata from ERBB2 CNA
+
+```{r metadata}
+# ERBB2 CNA value for each matched sample
+erbb2_row = which(data_cna$Hugo_Symbol == "ERBB2")
+stopifnot(length(erbb2_row) == 1)
+erbb2_cna = as.numeric(data_cna[erbb2_row, common_samples])
+
+# Clinical rows in the same order as the samples
+idx = match(substr(common_samples, 1, 12), data_patient$PATIENT_ID)
+
+metadata = data.frame(
+  sample_id    = common_samples,
+  patient_id   = substr(common_samples, 1, 12),
+  ERBB2_CNA    = erbb2_cna,
+  # Brief: CNA > 0 = amplified, everything else = non-amplified.
+  # "NonAmplified" is the first (reference) level, so positive log2 fold
+  # changes in DESeq2 mean HIGHER expression in ERBB2-amplified tumours.
+  ERBB2_status = factor(ifelse(erbb2_cna > 0, "Amplified", "NonAmplified"),
+                        levels = c("NonAmplified", "Amplified")),
+  subtype      = data_patient$SUBTYPE[idx],     # PAM50 subtype (e.g. BRCA_Her2)
+  age          = as.numeric(data_patient$AGE[idx]),
+  stage        = data_patient$AJCC_PATHOLOGIC_TUMOR_STAGE[idx],
+  # Overall survival: time in months, event = 1 if deceased, 0 if censored
+  OS_months    = as.numeric(data_patient$OS_MONTHS[idx]),
+  OS_event     = as.numeric(substr(data_patient$OS_STATUS[idx], 1, 1)),
+  stringsAsFactors = FALSE
+)
+rownames(metadata) = metadata$sample_id
+
+table(metadata$ERBB2_status)
+table(GISTIC_call = metadata$ERBB2_CNA, Group = metadata$ERBB2_status)
+```
+
+> **Note for the report.** The brief's rule (CNA > 0) includes GISTIC "gain"
+> calls (+1) as well as high-level amplifications (+2). Report how many
+> amplified tumours are +1 vs +2, and mention in the Limitations that low-level
+> gains are not the same as clinical HER2 positivity (IHC 3+ / ISH+). An
+> optional sensitivity analysis using only +2 strengthens the report.
+
+## A7. Sanity checks
+
+If the grouping is biologically meaningful, ERBB2 mRNA should be much higher
+in the amplified group, and HER2-enriched PAM50 tumours should be concentrated
+there.
+
+```{r sanity-checks, fig.width = 9, fig.height = 4}
+assay_tcga = assay_all[, metadata$sample_id]   # same column order as metadata
+stopifnot(identical(colnames(assay_tcga), rownames(metadata)))
+
+erbb2_expr = log2(assay_tcga["ERBB2", ] + 1)
+
+par(mfrow = c(1, 3))
+barplot(table(metadata$ERBB2_status), col = c("grey70", "firebrick"),
+        main = "TCGA: samples per group", ylab = "Number of tumours")
+boxplot(erbb2_expr ~ metadata$ERBB2_status, col = c("grey70", "firebrick"),
+        main = "ERBB2 mRNA by CNA group", xlab = "", ylab = "log2(RSEM + 1)")
+boxplot(erbb2_expr ~ factor(metadata$ERBB2_CNA), col = "grey85",
+        main = "ERBB2 mRNA by GISTIC call", xlab = "ERBB2 CNA", ylab = "log2(RSEM + 1)")
+
+wilcox.test(erbb2_expr ~ metadata$ERBB2_status)
+
+# PAM50 subtype by group
+table(metadata$subtype, metadata$ERBB2_status, useNA = "ifany")
+
+# Survival data available?
+cat("Samples with usable OS data:",
+    sum(!is.na(metadata$OS_months) & !is.na(metadata$OS_event) & metadata$OS_months > 0), "\n")
+```
+
+```{r save-sanity-figure, include = FALSE}
+png(file.path(fig_dir, "S1_tcga_erbb2_sanity.png"), width = 2400, height = 900, res = 200)
+par(mfrow = c(1, 3))
+barplot(table(metadata$ERBB2_status), col = c("grey70", "firebrick"),
+        main = "TCGA: samples per group", ylab = "Number of tumours")
+boxplot(erbb2_expr ~ metadata$ERBB2_status, col = c("grey70", "firebrick"),
+        main = "ERBB2 mRNA by CNA group", xlab = "", ylab = "log2(RSEM + 1)")
+boxplot(erbb2_expr ~ factor(metadata$ERBB2_CNA), col = "grey85",
+        main = "ERBB2 mRNA by GISTIC call", xlab = "ERBB2 CNA", ylab = "log2(RSEM + 1)")
+dev.off()
+```
+
+## A8. Cohort summary table (Table 1 of the report)
+
+```{r cohort-table}
+summarise_group = function(m) {
+  c(n                 = nrow(m),
+    age_median        = median(m$age, na.rm = TRUE),
+    deaths            = sum(m$OS_event == 1, na.rm = TRUE),
+    OS_median_followup_months = median(m$OS_months, na.rm = TRUE),
+    PAM50_Her2        = sum(m$subtype == "BRCA_Her2", na.rm = TRUE),
+    PAM50_LumA        = sum(m$subtype == "BRCA_LumA", na.rm = TRUE),
+    PAM50_LumB        = sum(m$subtype == "BRCA_LumB", na.rm = TRUE),
+    PAM50_Basal       = sum(m$subtype == "BRCA_Basal", na.rm = TRUE),
+    PAM50_Normal      = sum(m$subtype == "BRCA_Normal", na.rm = TRUE),
+    PAM50_missing     = sum(is.na(m$subtype) | m$subtype == ""))
+}
+cohort_table = data.frame(
+  Amplified    = summarise_group(metadata[metadata$ERBB2_status == "Amplified", ]),
+  NonAmplified = summarise_group(metadata[metadata$ERBB2_status == "NonAmplified", ]),
+  All          = summarise_group(metadata))
+cohort_table
+write.csv(cohort_table, file.path(table_dir, "table1_tcga_cohort_summary.csv"))
+```
+
+## A9. Save the matched TCGA objects
+
+```{r save-tcga}
+saveRDS(assay_tcga,      file.path(out_dir, "tcga_counts_matched.rds"))
+saveRDS(metadata,        file.path(out_dir, "tcga_metadata.rds"))
+saveRDS(gene_annotation, file.path(out_dir, "tcga_gene_annotation.rds"))
+write.csv(metadata, file.path(out_dir, "tcga_metadata.csv"), row.names = FALSE)
+```
+
+# Part B - METABRIC (validation cohort)
+
+METABRIC expression was measured with **Illumina HT-12 microarrays**, not
+RNA-seq. `data_mrna_illumina_microarray.txt` already contains log2-scale
+intensities, so it is **not** run through DESeq2. In the validation notebook we
+compare groups with a t-test/limma-style approach and apply the TCGA Cox model
+to per-gene z-scores, which puts the two platforms on a comparable scale.
+
+## B1. Read the METABRIC files
+
+```{r read-metabric}
+mb_patient = read.delim(file.path(metabric_dir, "data_clinical_patient.txt"),
+                        skip = 4, stringsAsFactors = FALSE, check.names = FALSE)
+mb_sample  = read.delim(file.path(metabric_dir, "data_clinical_sample.txt"),
+                        skip = 4, stringsAsFactors = FALSE, check.names = FALSE)
+mb_cna     = read.delim(file.path(metabric_dir, "data_cna.txt"),
+                        stringsAsFactors = FALSE, check.names = FALSE)
+mb_expr_raw = read.delim(file.path(metabric_dir, "data_mrna_illumina_microarray.txt"),
+                         stringsAsFactors = FALSE, check.names = FALSE)
+
+dim(mb_patient); dim(mb_sample); dim(mb_cna); dim(mb_expr_raw)
+```
+
+## B2. Clean the microarray matrix
+
+```{r clean-metabric-expr}
+mb_expr_raw = mb_expr_raw[!is.na(mb_expr_raw$Hugo_Symbol) & mb_expr_raw$Hugo_Symbol != "", ]
+mb_expr_all = as.matrix(mb_expr_raw[, -c(1, 2)])
+
+# Collapse duplicated symbols: keep the probe/row with the highest mean
+mb_means = rowMeans(mb_expr_all, na.rm = TRUE)
+ord      = order(mb_means, decreasing = TRUE)
+keep_row = sort(ord[!duplicated(mb_expr_raw$Hugo_Symbol[ord])])
+mb_expr_all = mb_expr_all[keep_row, ]
+rownames(mb_expr_all) = mb_expr_raw$Hugo_Symbol[keep_row]
+
+cat("METABRIC genes:", nrow(mb_expr_all), " samples:", ncol(mb_expr_all),
+    " missing values:", sum(is.na(mb_expr_all)), "\n")
+```
+
+## B3. Match samples and build METABRIC metadata
+
+METABRIC sample and patient IDs are identical (`MB-0000`), so matching is a
+simple intersection.
+
+```{r metabric-metadata}
+mb_common = intersect(colnames(mb_expr_all), colnames(mb_cna)[-c(1, 2)])
+mb_common = mb_common[mb_common %in% mb_patient$PATIENT_ID]
+
+mb_erbb2_cna = as.numeric(mb_cna[mb_cna$Hugo_Symbol == "ERBB2", mb_common])
+idx_p = match(mb_common, mb_patient$PATIENT_ID)
+idx_s = match(mb_common, mb_sample$SAMPLE_ID)
+
+mb_metadata = data.frame(
+  sample_id     = mb_common,
+  ERBB2_CNA     = mb_erbb2_cna,
+  ERBB2_status  = factor(ifelse(mb_erbb2_cna > 0, "Amplified", "NonAmplified"),
+                         levels = c("NonAmplified", "Amplified")),
+  HER2_status_clinical = mb_sample$HER2_STATUS[idx_s],   # independent check
+  pam50         = mb_patient$CLAUDIN_SUBTYPE[idx_p],
+  age           = as.numeric(mb_patient$AGE_AT_DIAGNOSIS[idx_p]),
+  OS_months     = as.numeric(mb_patient$OS_MONTHS[idx_p]),
+  OS_event      = as.numeric(substr(mb_patient$OS_STATUS[idx_p], 1, 1)),
+  stringsAsFactors = FALSE
+)
+rownames(mb_metadata) = mb_metadata$sample_id
+mb_expr = mb_expr_all[, mb_metadata$sample_id]
+
+table(mb_metadata$ERBB2_status)
+# How well does CNA-defined status agree with clinical HER2 status?
+table(CNA_group = mb_metadata$ERBB2_status, Clinical_HER2 = mb_metadata$HER2_status_clinical,
+      useNA = "ifany")
+```
+
+```{r metabric-sanity, fig.width = 5, fig.height = 4}
+boxplot(mb_expr["ERBB2", ] ~ mb_metadata$ERBB2_status, col = c("grey70", "firebrick"),
+        main = "METABRIC: ERBB2 mRNA by CNA group", xlab = "",
+        ylab = "log2 microarray intensity")
+```
+
+## B4. Save the matched METABRIC objects
+
+```{r save-metabric}
+saveRDS(mb_expr,     file.path(out_dir, "metabric_expr_matched.rds"))
+saveRDS(mb_metadata, file.path(out_dir, "metabric_metadata.rds"))
+write.csv(mb_metadata, file.path(out_dir, "metabric_metadata.csv"), row.names = FALSE)
+```
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```
