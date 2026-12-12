@@ -1,0 +1,2 @@
+"cohort","n","deaths","genes_used","C_index","C_index_SE","HR_per_SD","HR_95CI","cox_p","HR_adj_age_ERBB2","cox_adj_p","logrank_p"
+"METABRIC",1979,1143,"13/13",0.546,0.01,1.14,"1.08-1.21",4.93e-06,1.11,0.00047,0.000573

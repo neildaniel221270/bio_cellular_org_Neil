@@ -1,0 +1,7 @@
+"analysis","n_significant_terms","top_term","top_term_padj"
+"GO_BP_up",0,NA,NA
+"GO_BP_down",50,"intermediate filament organization",1.14e-05
+"KEGG_up",0,NA,NA
+"KEGG_down",8,"Cornified envelope formation",1.85e-05
+"Reactome_up",0,NA,NA
+"Reactome_down",13,"Keratinization",4.32e-08

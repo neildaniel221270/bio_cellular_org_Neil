@@ -1,0 +1,9 @@
+"category","subcategory","ID","Description","GeneRatio","BgRatio","pvalue","p.adjust","qvalue","geneID","Count"
+NA,NA,"hsa04382","Cornified envelope formation","10/60","118/6267",1.30294276525123e-07,1.85017872665674e-05,1.74182874933585e-05,"DSG1/KRT14/COL4A6/KRT5/COL17A1/KRT6B/KRT17/CLDN19/KRT16/KRT6A",10
+NA,NA,"hsa04519","Cadherin signaling","11/60","294/6267",8.78147074939312e-05,0.00623484423206912,0.00586971992196277,"DSG1/DCHS2/WNT11/KRT14/DES/KRT5/KRT6B/DSC3/KRT17/KRT16/KRT6A",11
+"Environmental Information Processing","Signal transduction","hsa04020","Calcium signaling pathway","8/60","185/6267",0.000340667751165381,0.0147803155087688,0.013914752183941,"PTGFR/PDE1C/TACR1/NTRK2/NTRK3/FGF10/CALML3/ADRB1",8
+"Organismal Systems","Digestive system","hsa04974","Protein digestion and absorption","5/60","67/6267",0.000416346915739967,0.0147803155087688,0.013914752183941,"ELN/COL9A3/COL4A6/COL22A1/COL17A1",5
+"Environmental Information Processing","Signal transduction","hsa04024","cAMP signaling pathway","7/60","162/6267",0.000826774299012085,0.019566991743286,0.0184211115744798,"FXYD1/EDN3/GRIA2/VIPR2/CRHR1/CALML3/ADRB1",7
+"Environmental Information Processing","Signaling molecules and interaction","hsa04080","Neuroactive ligand-receptor interaction","7/60","162/6267",0.000826774299012085,0.019566991743286,0.0184211115744798,"PTGFR/EDN3/TACR1/GRIA2/VIPR2/CRHR1/ADRB1",7
+"Human Diseases","Infectious disease: bacterial","hsa05150","Staphylococcus aureus infection","4/60","56/6267",0.0019235769684507,0.0364602056025683,0.0343250267718768,"DSG1/KRT14/KRT17/KRT16",4
+"Organismal Systems","Endocrine system","hsa04924","Renin secretion","4/60","57/6267",0.00205409609028554,0.0364602056025683,0.0343250267718768,"EDN3/PDE1C/CALML3/ADRB1",4

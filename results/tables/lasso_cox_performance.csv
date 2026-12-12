@@ -1,0 +1,3 @@
+"set","n","deaths","C_index","C_index_SE","logrank_p","HR_per_SD_risk","HR_95CI"
+"Training (70%)",739,104,0.728,0.029,2.47e-09,NA,NA
+"Test (30%)",316,44,0.536,0.056,0.078,1.43,"1.06-1.93"

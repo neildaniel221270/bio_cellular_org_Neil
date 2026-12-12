@@ -1,0 +1,4 @@
+"TCGA_direction","n_tested","same_direction","same_direction_and_padj_lt_0.05","pct_validated"
+"Up",57,57,50,87.7
+"Down",117,108,81,69.2
+"All",174,165,131,75.3
