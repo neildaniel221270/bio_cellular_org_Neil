@@ -1,0 +1,197 @@
+---
+title: "05 - LASSO-regularised Cox model of overall survival"
+author: "Neil"
+date: "`r Sys.Date()`"
+output: html_notebook
+---
+
+<!--
+DRAFT generated with AI assistance (coding-assistant mode). Read every chunk,
+rewrite the logic/comments in your own words where needed, and declare it in
+the GenAI declaration (component 3, collaborative mode).
+-->
+
+# Purpose
+
+Can the expression of the ERBB2-associated DEGs predict overall survival (OS)?
+
+* There are hundreds of DEGs but only ~150 deaths, so an ordinary Cox model
+  would overfit. **LASSO** (L1) regularisation shrinks most coefficients to
+  exactly zero and keeps a small set of genes (`alpha = 1` in glmnet).
+* The penalty strength λ is chosen by **10-fold cross-validation** on the
+  training set (partial-likelihood deviance).
+* To get an honest estimate of performance we hold out **30% of patients as a
+  test set** that is not used to fit the model. Performance = Harrell's
+  concordance index (C-index; 0.5 = random, 1 = perfect ranking) and a
+  log-rank test of high- vs low-risk groups.
+* Genes are **z-scored** (mean 0, SD 1) before fitting. This makes coefficients
+  comparable between genes (hazard ratio per 1 SD) and lets us apply the same
+  coefficients to z-scored METABRIC data in notebook 06.
+
+```{r setup}
+knitr::opts_knit$set(root.dir = getwd())
+out_dir   = "processed_data"
+table_dir = file.path("results", "tables")
+fig_dir   = file.path("results", "figures")
+for (d in c(table_dir, fig_dir)) dir.create(d, showWarnings = FALSE, recursive = TRUE)
+seed = 2026
+```
+
+```{r packages, message = FALSE}
+for (p in c("glmnet", "survival")) if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+if (!requireNamespace("DESeq2", quietly = TRUE)) BiocManager::install("DESeq2")
+library(glmnet)
+library(survival)
+library(DESeq2)
+```
+
+# 1. Build the survival data set
+
+```{r data}
+vsd      = readRDS(file.path(out_dir, "tcga_vsd.rds"))
+res_df   = readRDS(file.path(out_dir, "tcga_deseq2_results.rds"))
+metadata = as.data.frame(colData(vsd))
+
+deg_genes = res_df$gene[res_df$DEG != "NS"]
+
+# Patients with valid survival time (> 0) and status
+ok = !is.na(metadata$OS_months) & metadata$OS_months > 0 & !is.na(metadata$OS_event)
+x_all = t(assay(vsd)[deg_genes, ok])           # tumours x genes
+x_all = scale(x_all)                            # z-score each gene
+y_all = Surv(metadata$OS_months[ok], metadata$OS_event[ok])
+
+cat("Patients:", nrow(x_all), " Deaths:", sum(metadata$OS_event[ok]),
+    " Candidate genes (DEGs):", ncol(x_all), "\n")
+```
+
+# 2. Train / test split (70 / 30, stratified by event)
+
+```{r split}
+set.seed(seed)
+event    = metadata$OS_event[ok]
+train_id = c(sample(which(event == 1), round(0.7 * sum(event == 1))),
+             sample(which(event == 0), round(0.7 * sum(event == 0))))
+test_id  = setdiff(seq_len(nrow(x_all)), train_id)
+
+x_train = x_all[train_id, ]; y_train = y_all[train_id]
+x_test  = x_all[test_id, ];  y_test  = y_all[test_id]
+cat("Train:", length(train_id), "patients,", sum(y_train[, 2]), "deaths\n")
+cat("Test: ", length(test_id),  "patients,", sum(y_test[, 2]),  "deaths\n")
+```
+
+# 3. Cross-validated LASSO Cox (Figure 5A)
+
+```{r cv-lasso, fig.width = 7, fig.height = 5}
+set.seed(seed)
+cv_fit = cv.glmnet(x_train, y_train, family = "cox", alpha = 1, nfolds = 10,
+                   type.measure = "deviance")
+plot(cv_fit); title("LASSO Cox: 10-fold cross-validation", line = 2.5)
+
+png(file.path(fig_dir, "fig5a_lasso_cv.png"), width = 2100, height = 1500, res = 300)
+plot(cv_fit); title("LASSO Cox: 10-fold cross-validation", line = 2.5)
+invisible(dev.off())
+
+cat("lambda.min =", signif(cv_fit$lambda.min, 3), " genes:",
+    sum(coef(cv_fit, s = "lambda.min") != 0), "\n")
+cat("lambda.1se =", signif(cv_fit$lambda.1se, 3), " genes:",
+    sum(coef(cv_fit, s = "lambda.1se") != 0), "\n")
+```
+
+We use **lambda.min** (lowest cross-validated deviance). lambda.1se (the
+simplest model within one standard error) is more conservative; if it keeps
+zero genes, that itself is evidence that the survival signal is weak.
+
+```{r coefficients}
+lambda_use = "lambda.min"
+cf   = as.matrix(coef(cv_fit, s = lambda_use))
+sel  = cf[cf[, 1] != 0, , drop = FALSE]
+coef_tab = data.frame(gene        = rownames(sel),
+                      coefficient = round(sel[, 1], 4),
+                      HR_per_SD   = round(exp(sel[, 1]), 3),
+                      direction_in_ERBB2_amp = res_df[rownames(sel), "DEG"],
+                      log2FC      = round(res_df[rownames(sel), "log2FoldChange"], 2))
+coef_tab = coef_tab[order(abs(coef_tab$coefficient), decreasing = TRUE), ]
+coef_tab
+write.csv(coef_tab, file.path(table_dir, "table3_lasso_cox_genes.csv"), row.names = FALSE)
+saveRDS(list(cv_fit = cv_fit, lambda = lambda_use, genes = rownames(sel),
+             coef = setNames(sel[, 1], rownames(sel))),
+        file.path(out_dir, "tcga_lasso_cox_model.rds"))
+```
+
+# 4. Risk scores and performance
+
+The risk score is the linear predictor Σ(coefficient × z-scored expression).
+Patients are split into high/low risk at the **training-set median**, and the
+same cut-off is applied to the test set.
+
+```{r performance}
+if (nrow(coef_tab) > 0) {
+  risk_train = as.numeric(predict(cv_fit, newx = x_train, s = lambda_use, type = "link"))
+  risk_test  = as.numeric(predict(cv_fit, newx = x_test,  s = lambda_use, type = "link"))
+  cutoff     = median(risk_train)
+
+  c_train = concordance(y_train ~ risk_train, reverse = TRUE)
+  c_test  = concordance(y_test  ~ risk_test,  reverse = TRUE)
+
+  group_train = factor(ifelse(risk_train > cutoff, "High risk", "Low risk"), levels = c("Low risk", "High risk"))
+  group_test  = factor(ifelse(risk_test  > cutoff, "High risk", "Low risk"), levels = c("Low risk", "High risk"))
+
+  lr_train = survdiff(y_train ~ group_train)
+  lr_test  = survdiff(y_test  ~ group_test)
+  cox_test = summary(coxph(y_test ~ scale(risk_test)))
+
+  perf = data.frame(
+    set     = c("Training (70%)", "Test (30%)"),
+    n       = c(length(risk_train), length(risk_test)),
+    deaths  = c(sum(y_train[, 2]), sum(y_test[, 2])),
+    C_index = round(c(c_train$concordance, c_test$concordance), 3),
+    C_index_SE = round(sqrt(c(c_train$var, c_test$var)), 3),
+    logrank_p  = signif(c(1 - pchisq(lr_train$chisq, 1), 1 - pchisq(lr_test$chisq, 1)), 3),
+    HR_per_SD_risk = c(NA, round(cox_test$conf.int[1, 1], 2)),
+    HR_95CI = c(NA, paste0(round(cox_test$conf.int[1, 3], 2), "-", round(cox_test$conf.int[1, 4], 2))))
+  print(perf)
+  write.csv(perf, file.path(table_dir, "lasso_cox_performance.csv"), row.names = FALSE)
+} else {
+  message("LASSO selected no genes at ", lambda_use, ": no prognostic signature to evaluate.")
+}
+```
+
+# 5. Kaplan-Meier curves (Figure 5B, 5C)
+
+```{r km, fig.width = 12, fig.height = 5}
+km_plot = function(y, group, title) {
+  fit = survfit(y ~ group)
+  lr  = survdiff(y ~ group)
+  p   = 1 - pchisq(lr$chisq, length(lr$n) - 1)
+  plot(fit, col = c("#2166ac", "#b2182b"), lwd = 2, mark.time = TRUE,
+       xlab = "Overall survival (months)", ylab = "Survival probability", main = title)
+  legend("bottomleft", paste0(levels(group), " (n=", as.numeric(table(group)), ")"),
+         col = c("#2166ac", "#b2182b"), lwd = 2, bty = "n")
+  legend("topright", paste("log-rank p =", signif(p, 3)), bty = "n")
+}
+if (nrow(coef_tab) > 0) {
+  par(mfrow = c(1, 2))
+  km_plot(y_train, group_train, "B. TCGA training set")
+  km_plot(y_test,  group_test,  "C. TCGA held-out test set")
+  png(file.path(fig_dir, "fig5bc_lasso_KM.png"), width = 12, height = 5, units = "in", res = 300)
+  par(mfrow = c(1, 2))
+  km_plot(y_train, group_train, "B. TCGA training set")
+  km_plot(y_test,  group_test,  "C. TCGA held-out test set")
+  invisible(dev.off())
+}
+```
+
+# 6. Does ERBB2 amplification itself relate to survival? (context)
+
+```{r km-erbb2, fig.width = 6, fig.height = 5}
+grp = droplevels(metadata$ERBB2_status[ok])
+km_plot(y_all, grp, "TCGA: OS by ERBB2 CNA status")
+png(file.path(fig_dir, "S6_TCGA_KM_ERBB2_status.png"), width = 1800, height = 1500, res = 300)
+km_plot(y_all, grp, "TCGA: OS by ERBB2 CNA status")
+invisible(dev.off())
+summary(coxph(y_all ~ grp))$conf.int
+```
+
+```{r session-info}
+sessionInfo()
+```

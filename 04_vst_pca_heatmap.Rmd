@@ -1,0 +1,179 @@
+---
+title: "04 - Variance-stabilised expression, PCA and heatmap"
+author: "Neil"
+date: "`r Sys.Date()`"
+output: html_notebook
+---
+
+<!--
+DRAFT generated with AI assistance (coding-assistant mode). Read every chunk,
+rewrite the logic/comments in your own words where needed, and declare it in
+the GenAI declaration (component 3, collaborative mode).
+-->
+
+# Purpose
+
+Raw counts have a variance that grows with the mean, so highly expressed genes
+dominate distance-based methods. The **variance-stabilising transformation
+(VST)** puts genes on a log2-like scale with roughly constant variance, which is
+what PCA, clustering and the Cox model need.
+
+* **PCA** (unsupervised): do ERBB2-amplified and non-amplified tumours separate
+  on the main axes of variation, or is variation dominated by something else
+  (e.g. PAM50 subtype / ER status)?
+* **Heatmap**: what do the most significant DEGs look like across tumours, and
+  do tumours cluster by ERBB2 status?
+
+```{r setup}
+knitr::opts_knit$set(root.dir = getwd())
+out_dir   = "processed_data"
+table_dir = file.path("results", "tables")
+fig_dir   = file.path("results", "figures")
+for (d in c(table_dir, fig_dir)) dir.create(d, showWarnings = FALSE, recursive = TRUE)
+n_heatmap_genes = 50
+```
+
+```{r packages, message = FALSE}
+if (!require("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+if (!requireNamespace("DESeq2", quietly = TRUE))   BiocManager::install("DESeq2")
+if (!requireNamespace("pheatmap", quietly = TRUE)) install.packages("pheatmap")
+library(DESeq2)
+library(pheatmap)
+library(ggplot2)
+```
+
+# 1. VST
+
+`blind = TRUE` (default) ignores the design when estimating the transformation,
+so the PCA is not influenced by the ERBB2 grouping we want to look at.
+
+```{r vst}
+dds    = readRDS(file.path(out_dir, "tcga_dds.rds"))
+res_df = readRDS(file.path(out_dir, "tcga_deseq2_results.rds"))
+
+vsd = vst(dds, blind = TRUE)
+saveRDS(vsd, file.path(out_dir, "tcga_vsd.rds"))   # used by notebook 05
+dim(vsd)
+```
+
+# 2. PCA (Figure 3)
+
+`plotPCA` uses the 500 most variable genes. We colour the same PCA by ERBB2
+status and by PAM50 subtype.
+
+```{r pca, fig.width = 12, fig.height = 5}
+vsd$PAM50 = ifelse(is.na(vsd$subtype) | vsd$subtype == "", "Unknown",
+                   sub("BRCA_", "", vsd$subtype))
+
+pca_data = plotPCA(vsd, intgroup = c("ERBB2_status", "PAM50"), returnData = TRUE, ntop = 500)
+pct_var  = round(100 * attr(pca_data, "percentVar"), 1)
+
+p_status = ggplot(pca_data, aes(PC1, PC2, colour = ERBB2_status)) +
+  geom_point(size = 1.2, alpha = 0.7) +
+  scale_colour_manual(values = c(NonAmplified = "grey60", Amplified = "#b2182b")) +
+  labs(x = paste0("PC1 (", pct_var[1], "% variance)"),
+       y = paste0("PC2 (", pct_var[2], "% variance)"),
+       title = "A. Coloured by ERBB2 status", colour = "ERBB2") +
+  theme_bw()
+
+p_pam50 = ggplot(pca_data, aes(PC1, PC2, colour = PAM50)) +
+  geom_point(size = 1.2, alpha = 0.7) +
+  scale_colour_manual(values = c(Basal = "#e41a1c", Her2 = "#ff7f00", LumA = "#377eb8",
+                                 LumB = "#4daf4a", Normal = "#984ea3", Unknown = "grey80")) +
+  labs(x = paste0("PC1 (", pct_var[1], "% variance)"),
+       y = paste0("PC2 (", pct_var[2], "% variance)"),
+       title = "B. Coloured by PAM50 subtype", colour = "PAM50") +
+  theme_bw()
+
+p_status; p_pam50
+
+# Combine side by side without extra packages
+png(file.path(fig_dir, "fig3_PCA.png"), width = 12, height = 5, units = "in", res = 300)
+grid::grid.newpage()
+grid::pushViewport(grid::viewport(layout = grid::grid.layout(1, 2)))
+print(p_status, vp = grid::viewport(layout.pos.row = 1, layout.pos.col = 1))
+print(p_pam50,  vp = grid::viewport(layout.pos.row = 1, layout.pos.col = 2))
+invisible(dev.off())
+```
+
+Quantify how well each grouping explains PC1 and PC2 (R² from a linear model):
+
+```{r pca-stats}
+pca_r2 = data.frame(
+  grouping = c("ERBB2 status", "PAM50 subtype"),
+  R2_PC1 = c(summary(lm(PC1 ~ ERBB2_status, pca_data))$r.squared,
+             summary(lm(PC1 ~ PAM50, pca_data))$r.squared),
+  R2_PC2 = c(summary(lm(PC2 ~ ERBB2_status, pca_data))$r.squared,
+             summary(lm(PC2 ~ PAM50, pca_data))$r.squared))
+pca_r2$R2_PC1 = round(pca_r2$R2_PC1, 3); pca_r2$R2_PC2 = round(pca_r2$R2_PC2, 3)
+pca_r2
+write.csv(pca_r2, file.path(table_dir, "pca_variance_explained_by_group.csv"), row.names = FALSE)
+cat("Variance explained: PC1", pct_var[1], "% PC2", pct_var[2], "%\n")
+
+# Also: PCA on the DEGs only, to see if the DEGs separate the groups
+deg_genes = res_df$gene[res_df$DEG != "NS"]
+pc_deg = prcomp(t(assay(vsd)[deg_genes, ]))
+pct_deg = round(100 * pc_deg$sdev^2 / sum(pc_deg$sdev^2), 1)
+plot(pc_deg$x[, 1:2], col = ifelse(vsd$ERBB2_status == "Amplified", "#b2182b", "grey60"),
+     pch = 16, cex = 0.6, xlab = paste0("PC1 (", pct_deg[1], "%)"),
+     ylab = paste0("PC2 (", pct_deg[2], "%)"), main = "PCA on DEGs only")
+legend("topright", c("Amplified", "Non-amplified"), col = c("#b2182b", "grey60"), pch = 16)
+png(file.path(fig_dir, "S5_PCA_DEGs_only.png"), width = 1800, height = 1600, res = 300)
+plot(pc_deg$x[, 1:2], col = ifelse(vsd$ERBB2_status == "Amplified", "#b2182b", "grey60"),
+     pch = 16, cex = 0.6, xlab = paste0("PC1 (", pct_deg[1], "%)"),
+     ylab = paste0("PC2 (", pct_deg[2], "%)"), main = "PCA on DEGs only")
+legend("topright", c("Amplified", "Non-amplified"), col = c("#b2182b", "grey60"), pch = 16)
+invisible(dev.off())
+```
+
+# 3. Heatmap of the top DEGs (Figure 4)
+
+We take the `r n_heatmap_genes` DEGs with the smallest adjusted p-value,
+scale each gene across tumours (z-score, `scale = "row"`) so genes with
+different expression levels can be compared, and cluster genes and tumours
+with hierarchical clustering (Euclidean distance, complete linkage; pheatmap
+defaults).
+
+```{r heatmap, fig.width = 10, fig.height = 9}
+deg_sorted = res_df[res_df$DEG != "NS", ]
+deg_sorted = deg_sorted[order(deg_sorted$padj), ]
+top_genes  = head(deg_sorted$gene, n_heatmap_genes)
+
+mat = assay(vsd)[top_genes, ]
+
+annotation_col = data.frame(ERBB2_status = vsd$ERBB2_status,
+                            ERBB2_CNA    = factor(vsd$ERBB2_CNA),
+                            PAM50        = vsd$PAM50)
+rownames(annotation_col) = colnames(mat)
+annotation_colors = list(
+  ERBB2_status = c(NonAmplified = "grey80", Amplified = "#b2182b"),
+  ERBB2_CNA    = c("-2" = "#2166ac", "-1" = "#92c5de", "0" = "white", "1" = "#f4a582", "2" = "#b2182b"),
+  PAM50        = c(Basal = "#e41a1c", Her2 = "#ff7f00", LumA = "#377eb8",
+                   LumB = "#4daf4a", Normal = "#984ea3", Unknown = "grey90"))
+annotation_colors$ERBB2_CNA = annotation_colors$ERBB2_CNA[levels(annotation_col$ERBB2_CNA)]
+
+hm_args = list(mat, scale = "row", cluster_rows = TRUE, cluster_cols = TRUE,
+               show_colnames = FALSE, show_rownames = TRUE, fontsize_row = 7,
+               annotation_col = annotation_col, annotation_colors = annotation_colors,
+               breaks = seq(-3, 3, length.out = 101),      # cap z-scores at +/-3
+               color = colorRampPalette(c("#2166ac", "white", "#b2182b"))(100),
+               main = paste("Top", n_heatmap_genes, "DEGs (row z-score of VST)"))
+do.call(pheatmap, hm_args)
+do.call(pheatmap, c(hm_args, list(filename = file.path(fig_dir, "fig4_heatmap.png"),
+                                  width = 10, height = 9)))
+```
+
+How well does the top-level split of the tumour dendrogram match ERBB2 status?
+
+```{r cluster-agreement}
+# scale(t(mat)) = tumours x genes, each gene z-scored (as in the heatmap)
+hc = hclust(dist(scale(t(mat))), method = "complete")
+clusters = cutree(hc, k = 2)
+agree = table(Cluster = clusters, ERBB2 = vsd$ERBB2_status)
+agree
+write.csv(as.data.frame.matrix(agree), file.path(table_dir, "heatmap_cluster_vs_ERBB2.csv"))
+```
+
+```{r session-info}
+sessionInfo()
+```

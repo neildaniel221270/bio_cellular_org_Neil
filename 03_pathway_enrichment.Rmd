@@ -1,0 +1,192 @@
+---
+title: "03 - Pathway enrichment of ERBB2-associated DEGs (GO, KEGG, Reactome)"
+author: "Neil"
+date: "`r Sys.Date()`"
+output: html_notebook
+---
+
+<!--
+DRAFT generated with AI assistance (coding-assistant mode). Read every chunk,
+rewrite the logic/comments in your own words where needed, and declare it in
+the GenAI declaration (component 3, collaborative mode).
+NOTE: KEGG and Reactome need an internet connection / the reactome.db package.
+-->
+
+# Purpose
+
+A list of hundreds of DEGs is hard to interpret gene by gene. Over-representation
+analysis (ORA) asks whether genes belonging to a known biological process or
+pathway appear among the DEGs more often than expected by chance
+(hypergeometric test). We test **up-regulated** and **down-regulated** genes
+separately (as in Practical 3), because they usually reflect different biology.
+
+* Databases: GO Biological Process, KEGG pathways, Reactome pathways.
+* Background (universe): all genes that passed filtering and were tested in
+  DESeq2. Using the tested genes rather than the whole genome avoids inflating
+  enrichment for genes that are simply expressed in breast tissue.
+* Multiple testing: Benjamini-Hochberg, adjusted p < 0.05.
+* We also run a GSEA on the full ranked gene list (no cut-off needed) as a
+  robustness check.
+
+```{r setup}
+knitr::opts_knit$set(root.dir = getwd())
+out_dir   = "processed_data"
+table_dir = file.path("results", "tables")
+fig_dir   = file.path("results", "figures")
+for (d in c(table_dir, fig_dir)) dir.create(d, showWarnings = FALSE, recursive = TRUE)
+```
+
+```{r packages, message = FALSE}
+if (!require("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+for (p in c("clusterProfiler", "org.Hs.eg.db", "enrichplot", "ReactomePA"))
+  if (!requireNamespace(p, quietly = TRUE)) BiocManager::install(p)
+
+library(clusterProfiler)
+library(org.Hs.eg.db)
+library(enrichplot)
+library(ReactomePA)
+library(ggplot2)
+```
+
+# 1. Load DESeq2 results
+
+```{r load}
+res_df   = readRDS(file.path(out_dir, "tcga_deseq2_results.rds"))
+DE_up    = res_df$gene[res_df$DEG == "Up"]
+DE_down  = res_df$gene[res_df$DEG == "Down"]
+universe = res_df$gene[!is.na(res_df$padj)]
+cat("Up:", length(DE_up), " Down:", length(DE_down), " Universe:", length(universe), "\n")
+```
+
+# 2. GO Biological Process
+
+```{r go}
+run_go = function(genes) {
+  enrichGO(gene = genes, universe = universe, OrgDb = org.Hs.eg.db,
+           keyType = "SYMBOL", ont = "BP", pAdjustMethod = "BH",
+           pvalueCutoff = 0.05, qvalueCutoff = 0.05)
+}
+go_up   = run_go(DE_up)
+go_down = run_go(DE_down)
+
+head(as.data.frame(go_up)[, c("Description", "GeneRatio", "BgRatio", "p.adjust")], 10)
+head(as.data.frame(go_down)[, c("Description", "GeneRatio", "BgRatio", "p.adjust")], 10)
+```
+
+# 3. KEGG and Reactome (need Entrez IDs)
+
+```{r kegg-reactome}
+to_entrez = function(genes) {
+  bitr(genes, fromType = "SYMBOL", toType = "ENTREZID", OrgDb = org.Hs.eg.db)$ENTREZID
+}
+up_entrez       = to_entrez(DE_up)
+down_entrez     = to_entrez(DE_down)
+universe_entrez = to_entrez(universe)
+
+kegg_up   = enrichKEGG(gene = up_entrez,   universe = universe_entrez, organism = "hsa",
+                       pAdjustMethod = "BH", pvalueCutoff = 0.05, qvalueCutoff = 0.05)
+kegg_down = enrichKEGG(gene = down_entrez, universe = universe_entrez, organism = "hsa",
+                       pAdjustMethod = "BH", pvalueCutoff = 0.05, qvalueCutoff = 0.05)
+
+reactome_up   = enrichPathway(gene = up_entrez,   universe = universe_entrez, organism = "human",
+                              pAdjustMethod = "BH", pvalueCutoff = 0.05, qvalueCutoff = 0.05,
+                              readable = TRUE)
+reactome_down = enrichPathway(gene = down_entrez, universe = universe_entrez, organism = "human",
+                              pAdjustMethod = "BH", pvalueCutoff = 0.05, qvalueCutoff = 0.05,
+                              readable = TRUE)
+
+# Make KEGG gene IDs readable (symbols instead of Entrez)
+if (!is.null(kegg_up))   kegg_up   = setReadable(kegg_up,   OrgDb = org.Hs.eg.db, keyType = "ENTREZID")
+if (!is.null(kegg_down)) kegg_down = setReadable(kegg_down, OrgDb = org.Hs.eg.db, keyType = "ENTREZID")
+```
+
+# 4. Save tables and a summary of significant terms
+
+```{r save-tables}
+results_list = list(GO_BP_up = go_up, GO_BP_down = go_down,
+                    KEGG_up = kegg_up, KEGG_down = kegg_down,
+                    Reactome_up = reactome_up, Reactome_down = reactome_down)
+
+summary_tab = data.frame(analysis = names(results_list),
+                         n_significant_terms = sapply(results_list, function(x)
+                           if (is.null(x)) 0 else nrow(as.data.frame(x))),
+                         top_term = sapply(results_list, function(x)
+                           if (is.null(x) || nrow(as.data.frame(x)) == 0) NA
+                           else as.data.frame(x)$Description[1]),
+                         top_term_padj = sapply(results_list, function(x)
+                           if (is.null(x) || nrow(as.data.frame(x)) == 0) NA
+                           else signif(as.data.frame(x)$p.adjust[1], 3)))
+summary_tab
+write.csv(summary_tab, file.path(table_dir, "enrichment_summary.csv"), row.names = FALSE)
+
+for (nm in names(results_list)) {
+  if (!is.null(results_list[[nm]]))
+    write.csv(as.data.frame(results_list[[nm]]),
+              file.path(table_dir, paste0("enrichment_", nm, ".csv")), row.names = FALSE)
+}
+```
+
+# 5. Dot plots (Figure 2)
+
+```{r dotplots, fig.width = 9, fig.height = 6}
+save_dot = function(x, title, file) {
+  if (is.null(x) || nrow(as.data.frame(x)) == 0) { message("No significant terms: ", title); return(invisible()) }
+  p = dotplot(x, showCategory = 10) + ggtitle(title)
+  print(p)
+  ggsave(file.path(fig_dir, file), p, width = 9, height = 6, dpi = 300)
+}
+save_dot(go_up,         "GO BP: up-regulated in ERBB2-amplified",     "fig2a_GO_up.png")
+save_dot(go_down,       "GO BP: down-regulated in ERBB2-amplified",   "fig2b_GO_down.png")
+save_dot(kegg_up,       "KEGG: up-regulated in ERBB2-amplified",      "fig2c_KEGG_up.png")
+save_dot(kegg_down,     "KEGG: down-regulated in ERBB2-amplified",    "fig2d_KEGG_down.png")
+save_dot(reactome_up,   "Reactome: up-regulated in ERBB2-amplified",  "fig2e_Reactome_up.png")
+save_dot(reactome_down, "Reactome: down-regulated in ERBB2-amplified","fig2f_Reactome_down.png")
+```
+
+# 6. Tree plot of related GO terms (supplementary)
+
+Many GO terms overlap. A tree plot groups terms that share genes, which makes
+the main themes easier to see.
+
+```{r treeplot, fig.width = 11, fig.height = 7}
+for (nm in c("GO_BP_up", "GO_BP_down")) {
+  x = results_list[[nm]]
+  if (!is.null(x) && nrow(as.data.frame(x)) >= 5) {
+    p = treeplot(pairwise_termsim(x), showCategory = 20) + ggtitle(nm)
+    print(p)
+    ggsave(file.path(fig_dir, paste0("S3_treeplot_", nm, ".png")), p, width = 11, height = 7, dpi = 300)
+  }
+}
+```
+
+# 7. GSEA on the full ranked list (robustness check)
+
+ORA depends on the padj and fold-change cut-offs. GSEA instead uses every
+tested gene, ranked by the DESeq2 Wald statistic, and asks whether a gene set
+is concentrated at the top (up in amplified) or bottom (down in amplified).
+
+```{r gsea, fig.width = 9, fig.height = 6}
+ranked = res_df$stat[!is.na(res_df$stat)]
+names(ranked) = res_df$gene[!is.na(res_df$stat)]
+ranked = sort(ranked, decreasing = TRUE)
+
+set.seed(2026)
+gsea_go = gseGO(geneList = ranked, OrgDb = org.Hs.eg.db, keyType = "SYMBOL",
+                ont = "BP", minGSSize = 15, maxGSSize = 500,
+                pvalueCutoff = 0.05, pAdjustMethod = "BH", verbose = FALSE)
+gsea_df = as.data.frame(gsea_go)
+head(gsea_df[order(gsea_df$NES, decreasing = TRUE), c("Description", "NES", "p.adjust")], 10)
+head(gsea_df[order(gsea_df$NES), c("Description", "NES", "p.adjust")], 10)
+write.csv(gsea_df, file.path(table_dir, "gsea_GO_BP.csv"), row.names = FALSE)
+
+if (nrow(gsea_df) > 0) {
+  p = dotplot(gsea_go, showCategory = 10, split = ".sign") + facet_grid(. ~ .sign) +
+    ggtitle("GSEA GO BP (activated = up in ERBB2-amplified)")
+  print(p)
+  ggsave(file.path(fig_dir, "S4_GSEA_GO.png"), p, width = 11, height = 7, dpi = 300)
+}
+```
+
+```{r session-info}
+sessionInfo()
+```

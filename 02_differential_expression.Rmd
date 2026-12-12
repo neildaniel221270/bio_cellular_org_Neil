@@ -1,0 +1,239 @@
+---
+title: "02 - Differential expression: ERBB2-amplified vs non-amplified (DESeq2)"
+author: "Neil"
+date: "`r Sys.Date()`"
+output: html_notebook
+---
+
+<!--
+DRAFT generated with AI assistance (coding-assistant mode). Read every chunk,
+rewrite the logic/comments in your own words where needed, and declare it in
+the GenAI declaration (component 3, collaborative mode).
+-->
+
+# Purpose
+
+Find genes whose expression differs between ERBB2-amplified and non-amplified
+primary breast tumours in TCGA, using DESeq2 as in Practical 2.
+
+* **Contrast:** Amplified vs NonAmplified. NonAmplified is the reference
+  level, so a **positive log2 fold change = higher expression in
+  ERBB2-amplified tumours**.
+* **DEG definition:** Benjamini-Hochberg adjusted p (padj) < 0.05 **and**
+  |log2 fold change| > 1 (at least a two-fold difference). The padj cut-off
+  controls the false discovery rate at 5% across ~18,000 tests; the fold-change
+  cut-off keeps only differences large enough to be biologically meaningful.
+
+Input: `processed_data/` from notebook 01. Run time: DESeq2 on ~1,000 samples
+takes roughly 10-30 minutes on a laptop.
+
+```{r setup}
+knitr::opts_knit$set(root.dir = getwd())
+out_dir   = "processed_data"
+table_dir = file.path("results", "tables")
+fig_dir   = file.path("results", "figures")
+for (d in c(table_dir, fig_dir)) dir.create(d, showWarnings = FALSE, recursive = TRUE)
+
+padj_cutoff = 0.05
+lfc_cutoff  = 1
+```
+
+```{r packages, message = FALSE}
+if (!require("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+if (!requireNamespace("DESeq2", quietly = TRUE))       BiocManager::install("DESeq2")
+if (!requireNamespace("org.Hs.eg.db", quietly = TRUE)) BiocManager::install("org.Hs.eg.db")
+if (!requireNamespace("ggplot2", quietly = TRUE))      install.packages("ggplot2")
+if (!requireNamespace("ggrepel", quietly = TRUE))      install.packages("ggrepel")
+
+library(DESeq2)
+library(org.Hs.eg.db)
+library(ggplot2)
+library(ggrepel)
+```
+
+# 1. Load the matched data from notebook 01
+
+```{r load}
+counts   = readRDS(file.path(out_dir, "tcga_counts_matched.rds"))
+metadata = readRDS(file.path(out_dir, "tcga_metadata.rds"))
+stopifnot(identical(colnames(counts), rownames(metadata)))
+
+dim(counts)
+table(metadata$ERBB2_status)
+```
+
+# 2. Filter lowly expressed genes
+
+Genes with almost no reads add noise and multiple-testing burden without
+information. Following the DESeq2 vignette, we keep genes with at least 10
+counts in at least as many samples as the **smallest group** (here the
+amplified group), so a gene expressed only in amplified tumours is still kept.
+
+```{r filter}
+smallest_group_size = min(table(metadata$ERBB2_status))
+keep   = rowSums(counts >= 10) >= smallest_group_size
+counts = counts[keep, ]
+cat("Smallest group size:", smallest_group_size, "\n")
+cat("Genes kept after filtering:", sum(keep), "of", length(keep), "\n")
+```
+
+# 3. Run DESeq2
+
+DESeq2 estimates size factors (library-size normalisation), gene-wise
+dispersions, and fits a negative-binomial GLM with the design `~ ERBB2_status`.
+
+```{r deseq}
+dds = DESeqDataSetFromMatrix(countData = counts,
+                             colData   = metadata,
+                             design    = ~ ERBB2_status)
+dds$ERBB2_status = relevel(dds$ERBB2_status, ref = "NonAmplified")
+
+# Tip: on Windows you can speed this up with
+#   library(BiocParallel); dds = DESeq(dds, parallel = TRUE, BPPARAM = SnowParam(4))
+dds = DESeq(dds)
+resultsNames(dds)
+
+saveRDS(dds, file.path(out_dir, "tcga_dds.rds"))   # reused by notebooks 04 and 05
+```
+
+# 4. Results table
+
+```{r results}
+res = results(dds,
+              contrast = c("ERBB2_status", "Amplified", "NonAmplified"),
+              alpha    = padj_cutoff)
+summary(res)
+
+res_df = as.data.frame(res)
+res_df$gene = rownames(res_df)
+
+# Add chromosome band (e.g. 17q12) to spot genes on the ERBB2 amplicon.
+# Some TCGA symbols are old names (e.g. C17orf37 = MIEN1), so fall back to aliases.
+band = AnnotationDbi::mapIds(org.Hs.eg.db, keys = res_df$gene, keytype = "SYMBOL",
+                             column = "MAP", multiVals = "first")
+missing = is.na(band)
+band_alias = suppressMessages(AnnotationDbi::mapIds(org.Hs.eg.db, keys = res_df$gene[missing],
+                                                    keytype = "ALIAS", column = "MAP",
+                                                    multiVals = "first"))
+band[missing] = band_alias
+res_df$cytoband = unname(band[res_df$gene])
+
+res_df$DEG = ifelse(!is.na(res_df$padj) & res_df$padj < padj_cutoff &
+                      abs(res_df$log2FoldChange) > lfc_cutoff,
+                    ifelse(res_df$log2FoldChange > 0, "Up", "Down"), "NS")
+table(res_df$DEG)
+
+res_df = res_df[order(res_df$padj), c("gene", "cytoband", "baseMean", "log2FoldChange",
+                                      "lfcSE", "stat", "pvalue", "padj", "DEG")]
+write.csv(res_df, file.path(table_dir, "deseq2_all_genes.csv"), row.names = FALSE)
+
+deg_df = res_df[res_df$DEG != "NS", ]
+write.csv(deg_df, file.path(table_dir, "deseq2_DEGs.csv"), row.names = FALSE)
+saveRDS(res_df, file.path(out_dir, "tcga_deseq2_results.rds"))
+```
+
+# 5. Top 10 DEGs ranked by fold change
+
+Among significant DEGs (padj < 0.05 and |log2FC| > 1) we rank by the absolute
+log2 fold change, as the brief asks.
+We report the overall top 10 and, because most of the largest changes may go
+in one direction, the top 10 up- and top 10 down-regulated genes separately.
+
+```{r top10}
+deg_ranked = deg_df[order(abs(deg_df$log2FoldChange), decreasing = TRUE), ]
+top10      = head(deg_ranked, 10)
+top10_up   = head(deg_ranked[deg_ranked$DEG == "Up", ], 10)
+top10_down = head(deg_ranked[deg_ranked$DEG == "Down", ], 10)
+
+fmt = function(d) {
+  data.frame(Gene = d$gene, Cytoband = d$cytoband,
+             baseMean = round(d$baseMean, 1),
+             log2FC = round(d$log2FoldChange, 2),
+             lfcSE = round(d$lfcSE, 3),
+             padj = signif(d$padj, 3))
+}
+fmt(top10)
+fmt(top10_up)
+fmt(top10_down)
+
+write.csv(fmt(top10),      file.path(table_dir, "table2_top10_DEGs_by_foldchange.csv"), row.names = FALSE)
+write.csv(fmt(top10_up),   file.path(table_dir, "top10_up_DEGs.csv"),   row.names = FALSE)
+write.csv(fmt(top10_down), file.path(table_dir, "top10_down_DEGs.csv"), row.names = FALSE)
+
+# How many DEGs sit on the 17q12-q21 ERBB2 amplicon region?
+amplicon = grepl("^17q(12|21)", deg_df$cytoband)
+table(Direction = deg_df$DEG, On_17q12_q21 = amplicon)
+```
+
+# 6. Volcano plot (Figure 1)
+
+```{r volcano, fig.width = 7, fig.height = 6}
+plot_df = res_df[!is.na(res_df$padj), ]
+plot_df$neglog10padj = -log10(pmax(plot_df$padj, 1e-300))   # cap to avoid Inf
+label_genes = unique(c(top10$gene, top10_up$gene[1:5], top10_down$gene[1:5]))
+
+volcano = ggplot(plot_df, aes(log2FoldChange, neglog10padj, colour = DEG)) +
+  geom_point(size = 0.6, alpha = 0.6) +
+  scale_colour_manual(values = c(Down = "#2166ac", NS = "grey75", Up = "#b2182b"),
+                      labels = c(Down = paste0("Down (", sum(deg_df$DEG == "Down"), ")"),
+                                 NS = "Not significant",
+                                 Up = paste0("Up (", sum(deg_df$DEG == "Up"), ")"))) +
+  geom_vline(xintercept = c(-lfc_cutoff, lfc_cutoff), linetype = "dashed") +
+  geom_hline(yintercept = -log10(padj_cutoff), linetype = "dashed") +
+  geom_text_repel(data = plot_df[plot_df$gene %in% label_genes, ],
+                  aes(label = gene), colour = "black", size = 3, max.overlaps = 30) +
+  labs(x = "log2 fold change (Amplified vs Non-amplified)",
+       y = "-log10 adjusted p-value", colour = "",
+       title = "TCGA BRCA: ERBB2-amplified vs non-amplified") +
+  theme_bw()
+volcano
+ggsave(file.path(fig_dir, "fig1_volcano.png"), volcano, width = 7, height = 6, dpi = 300)
+```
+
+# 7. MA plot (supplementary)
+
+```{r ma-plot, fig.width = 6, fig.height = 5}
+plotMA(res, ylim = c(-6, 6), main = "MA plot: Amplified vs Non-amplified")
+png(file.path(fig_dir, "S2_MA_plot.png"), width = 1800, height = 1500, res = 300)
+plotMA(res, ylim = c(-6, 6), main = "MA plot: Amplified vs Non-amplified")
+invisible(dev.off())
+```
+
+# 8. Sensitivity analysis: high-level amplification only
+
+The brief's rule (CNA > 0) also counts low-level gains (GISTIC +1). As a check,
+we compare only high-level amplified tumours (+2) with non-amplified tumours,
+leaving out the +1 tumours, and see how many of the main DEGs are recovered.
+Set `run_sensitivity = FALSE` to skip this slow step.
+
+```{r sensitivity}
+run_sensitivity = TRUE
+if (run_sensitivity) {
+  sel      = metadata$ERBB2_CNA == 2 | metadata$ERBB2_CNA <= 0
+  dds_hl   = DESeqDataSetFromMatrix(countData = counts[, sel],
+                                    colData   = droplevels(metadata[sel, ]),
+                                    design    = ~ ERBB2_status)
+  dds_hl$ERBB2_status = relevel(dds_hl$ERBB2_status, ref = "NonAmplified")
+  dds_hl   = DESeq(dds_hl)
+  res_hl   = as.data.frame(results(dds_hl, contrast = c("ERBB2_status", "Amplified", "NonAmplified")))
+  deg_hl   = rownames(res_hl)[!is.na(res_hl$padj) & res_hl$padj < padj_cutoff &
+                                abs(res_hl$log2FoldChange) > lfc_cutoff]
+  sens = data.frame(
+    analysis = c("Main (CNA > 0)", "High-level only (CNA = 2)"),
+    n_amplified = c(sum(metadata$ERBB2_status == "Amplified"), sum(metadata$ERBB2_CNA == 2)),
+    n_DEGs = c(nrow(deg_df), length(deg_hl)),
+    overlap_with_main = c(nrow(deg_df), length(intersect(deg_hl, deg_df$gene))))
+  print(sens)
+  cat("Correlation of log2FC (main vs high-level only):",
+      round(cor(res_df$log2FoldChange, res_hl[res_df$gene, "log2FoldChange"],
+                use = "complete.obs"), 3), "\n")
+  write.csv(sens, file.path(table_dir, "S_sensitivity_high_level_amplification.csv"), row.names = FALSE)
+  hl_top = res_hl[deg_hl, ]
+  hl_top = hl_top[order(abs(hl_top$log2FoldChange), decreasing = TRUE), ][1:10, c("baseMean", "log2FoldChange", "padj")]
+  print(hl_top)
+}
+```
+
+```{r session-info}
+sessionInfo()
+```

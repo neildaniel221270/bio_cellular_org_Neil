@@ -1,0 +1,260 @@
+---
+title: "06 - Independent validation in METABRIC"
+author: "Neil"
+date: "`r Sys.Date()`"
+output: html_notebook
+---
+
+<!--
+DRAFT generated with AI assistance (coding-assistant mode). Read every chunk,
+rewrite the logic/comments in your own words where needed, and declare it in
+the GenAI declaration (component 3, collaborative mode).
+-->
+
+# Purpose
+
+Test whether findings from TCGA reproduce in an independent cohort, METABRIC
+(~2,000 breast tumours, Illumina HT-12 microarrays). The ERBB2 groups are
+defined the same way (GISTIC CNA > 0 = amplified).
+
+Because METABRIC is a **microarray** data set (continuous log2 intensities,
+not counts), DESeq2 does not apply. We use **limma** (linear models with
+empirical-Bayes moderated t-tests), the standard equivalent for microarrays.
+
+Findings tested:
+
+1. **Differential expression reproduces**: TCGA DEGs change in the same
+   direction (and are significant) in METABRIC; effect sizes correlate.
+2. **The TCGA LASSO Cox signature is prognostic** in METABRIC: apply the TCGA
+   coefficients to METABRIC z-scores, split at the median, compare survival.
+3. **The heatmap pattern reproduces**: the same top DEGs separate amplified
+   from non-amplified tumours.
+4. **Context**: association of ERBB2 amplification itself with survival in
+   both cohorts.
+5. *(Optional, needs clusterProfiler)*: GO enrichment of METABRIC DEGs overlaps
+   with TCGA.
+
+```{r setup}
+knitr::opts_knit$set(root.dir = getwd())
+out_dir   = "processed_data"
+table_dir = file.path("results", "tables")
+fig_dir   = file.path("results", "figures")
+for (d in c(table_dir, fig_dir)) dir.create(d, showWarnings = FALSE, recursive = TRUE)
+padj_cutoff = 0.05
+```
+
+```{r packages, message = FALSE}
+if (!require("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+if (!requireNamespace("limma", quietly = TRUE))    BiocManager::install("limma")
+for (p in c("survival", "pheatmap", "ggplot2", "ggrepel"))
+  if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+library(limma)
+library(survival)
+library(pheatmap)
+library(ggplot2)
+library(ggrepel)
+```
+
+# 1. Load data
+
+```{r load}
+mb_expr  = readRDS(file.path(out_dir, "metabric_expr_matched.rds"))
+mb_meta  = readRDS(file.path(out_dir, "metabric_metadata.rds"))
+tcga_res = readRDS(file.path(out_dir, "tcga_deseq2_results.rds"))
+lasso    = readRDS(file.path(out_dir, "tcga_lasso_cox_model.rds"))
+stopifnot(identical(colnames(mb_expr), rownames(mb_meta)))
+
+table(mb_meta$ERBB2_status)
+tcga_degs = tcga_res[tcga_res$DEG != "NS", ]
+cat("TCGA DEGs:", nrow(tcga_degs), " of which measured in METABRIC:",
+    sum(tcga_degs$gene %in% rownames(mb_expr)), "\n")
+```
+
+# 2. Finding 1: differential expression in METABRIC (limma)
+
+```{r limma}
+design = model.matrix(~ ERBB2_status, data = mb_meta)     # NonAmplified = reference
+fit    = eBayes(lmFit(mb_expr, design))
+mb_res = topTable(fit, coef = "ERBB2_statusAmplified", number = Inf, sort.by = "none")
+mb_res$gene = rownames(mb_res)
+write.csv(mb_res[order(mb_res$adj.P.Val), ], file.path(table_dir, "metabric_limma_all_genes.csv"),
+          row.names = FALSE)
+
+# Compare with TCGA DEGs measured on the array
+cmp = merge(tcga_degs[, c("gene", "log2FoldChange", "padj", "DEG")],
+            mb_res[, c("gene", "logFC", "adj.P.Val")], by = "gene")
+colnames(cmp) = c("gene", "TCGA_log2FC", "TCGA_padj", "TCGA_direction", "METABRIC_logFC", "METABRIC_padj")
+cmp$same_direction = sign(cmp$TCGA_log2FC) == sign(cmp$METABRIC_logFC)
+cmp$validated      = cmp$same_direction & cmp$METABRIC_padj < padj_cutoff
+
+val_summary = data.frame(
+  TCGA_direction = c("Up", "Down", "All"),
+  n_tested       = c(sum(cmp$TCGA_direction == "Up"), sum(cmp$TCGA_direction == "Down"), nrow(cmp)),
+  same_direction = c(sum(cmp$same_direction[cmp$TCGA_direction == "Up"]),
+                     sum(cmp$same_direction[cmp$TCGA_direction == "Down"]),
+                     sum(cmp$same_direction)),
+  same_direction_and_padj_lt_0.05 = c(sum(cmp$validated[cmp$TCGA_direction == "Up"]),
+                                      sum(cmp$validated[cmp$TCGA_direction == "Down"]),
+                                      sum(cmp$validated)))
+val_summary$pct_validated = round(100 * val_summary$same_direction_and_padj_lt_0.05 / val_summary$n_tested, 1)
+val_summary
+
+rho = cor.test(cmp$TCGA_log2FC, cmp$METABRIC_logFC, method = "spearman", exact = FALSE)
+cat("Spearman rho (TCGA log2FC vs METABRIC logFC):", round(rho$estimate, 3),
+    " p =", signif(rho$p.value, 3), "\n")
+# Binomial test: is agreement in direction better than chance (50%)?
+binom.test(sum(cmp$same_direction), nrow(cmp), p = 0.5)$p.value
+
+write.csv(val_summary, file.path(table_dir, "table4a_metabric_DEG_validation.csv"), row.names = FALSE)
+write.csv(cmp, file.path(table_dir, "metabric_vs_tcga_DEGs.csv"), row.names = FALSE)
+
+# The TCGA top 10 genes in METABRIC
+top10 = read.csv(file.path(table_dir, "table2_top10_DEGs_by_foldchange.csv"))
+top10_val = merge(top10[, c("Gene", "log2FC", "padj")],
+                  mb_res[, c("gene", "logFC", "adj.P.Val")], by.x = "Gene", by.y = "gene", all.x = TRUE)
+colnames(top10_val) = c("Gene", "TCGA_log2FC", "TCGA_padj", "METABRIC_logFC", "METABRIC_padj")
+top10_val = top10_val[match(top10$Gene, top10_val$Gene), ]
+top10_val$METABRIC_logFC = round(top10_val$METABRIC_logFC, 2)
+top10_val$METABRIC_padj  = signif(top10_val$METABRIC_padj, 3)
+top10_val
+write.csv(top10_val, file.path(table_dir, "table4b_top10_in_metabric.csv"), row.names = FALSE)
+```
+
+```{r fc-scatter, fig.width = 6.5, fig.height = 6}
+p_sc = ggplot(cmp, aes(TCGA_log2FC, METABRIC_logFC, colour = validated)) +
+  geom_hline(yintercept = 0, colour = "grey50") + geom_vline(xintercept = 0, colour = "grey50") +
+  geom_point(size = 0.9, alpha = 0.7) +
+  scale_colour_manual(values = c(`TRUE` = "#b2182b", `FALSE` = "grey60"),
+                      labels = c(`TRUE` = "Same direction, padj < 0.05", `FALSE` = "Not validated")) +
+  geom_text_repel(data = cmp[cmp$gene %in% top10$Gene, ], aes(label = gene),
+                  colour = "black", size = 3) +
+  labs(x = "TCGA log2 fold change (DESeq2)", y = "METABRIC log2 fold change (limma)",
+       colour = "", title = paste0("A. TCGA DEGs in METABRIC (Spearman rho = ",
+                                   round(rho$estimate, 2), ")")) +
+  theme_bw() + theme(legend.position = "bottom")
+p_sc
+ggsave(file.path(fig_dir, "fig6a_metabric_fc_scatter.png"), p_sc, width = 6.5, height = 6, dpi = 300)
+```
+
+# 3. Finding 2: the TCGA LASSO Cox signature in METABRIC
+
+Microarray intensities and RNA-seq VST values are on different scales, so each
+signature gene is z-scored **within METABRIC**, then multiplied by the TCGA
+coefficients. Patients are split at the METABRIC median risk score.
+
+```{r signature}
+sig_genes  = lasso$genes
+present    = sig_genes[sig_genes %in% rownames(mb_expr)]
+cat("Signature genes:", length(sig_genes), " present on the METABRIC array:", length(present), "\n")
+if (length(setdiff(sig_genes, present)) > 0) cat("Missing:", setdiff(sig_genes, present), "\n")
+
+ok   = !is.na(mb_meta$OS_months) & mb_meta$OS_months > 0 & !is.na(mb_meta$OS_event)
+z    = scale(t(mb_expr[present, ok, drop = FALSE]))
+z[is.na(z)] = 0
+risk = as.numeric(z %*% lasso$coef[present])
+y_mb = Surv(mb_meta$OS_months[ok], mb_meta$OS_event[ok])
+
+group_mb = factor(ifelse(risk > median(risk), "High risk", "Low risk"), levels = c("Low risk", "High risk"))
+c_mb     = concordance(y_mb ~ risk, reverse = TRUE)
+cox_mb   = summary(coxph(y_mb ~ scale(risk)))
+cox_mb_adj = summary(coxph(y_mb ~ scale(risk) + mb_meta$age[ok] + mb_meta$ERBB2_status[ok]))
+lr_mb    = survdiff(y_mb ~ group_mb)
+
+sig_val = data.frame(
+  cohort = "METABRIC", n = sum(ok), deaths = sum(mb_meta$OS_event[ok]),
+  genes_used = paste0(length(present), "/", length(sig_genes)),
+  C_index = round(c_mb$concordance, 3), C_index_SE = round(sqrt(c_mb$var), 3),
+  HR_per_SD = round(cox_mb$conf.int[1, 1], 2),
+  HR_95CI = paste0(round(cox_mb$conf.int[1, 3], 2), "-", round(cox_mb$conf.int[1, 4], 2)),
+  cox_p = signif(cox_mb$coefficients[1, 5], 3),
+  HR_adj_age_ERBB2 = round(cox_mb_adj$conf.int[1, 1], 2),
+  cox_adj_p = signif(cox_mb_adj$coefficients[1, 5], 3),
+  logrank_p = signif(1 - pchisq(lr_mb$chisq, 1), 3))
+sig_val
+write.csv(sig_val, file.path(table_dir, "table4c_metabric_signature_validation.csv"), row.names = FALSE)
+```
+
+```{r km-functions}
+km_plot = function(y, group, title, cols = c("#2166ac", "#b2182b")) {
+  fit = survfit(y ~ group)
+  lr  = survdiff(y ~ group)
+  p   = 1 - pchisq(lr$chisq, length(lr$n) - 1)
+  plot(fit, col = cols, lwd = 2, mark.time = FALSE,
+       xlab = "Overall survival (months)", ylab = "Survival probability", main = title)
+  legend("bottomleft", paste0(levels(group), " (n=", as.numeric(table(group)), ")"),
+         col = cols, lwd = 2, bty = "n")
+  legend("topright", paste("log-rank p =", signif(p, 3)), bty = "n")
+}
+```
+
+# 4. Finding 4 (context): ERBB2 amplification and survival in METABRIC
+
+```{r km-metabric, fig.width = 12, fig.height = 5}
+grp_mb = droplevels(mb_meta$ERBB2_status[ok])
+par(mfrow = c(1, 2))
+km_plot(y_mb, group_mb, "B. METABRIC: TCGA LASSO signature")
+km_plot(y_mb, grp_mb,   "C. METABRIC: OS by ERBB2 CNA status", cols = c("grey50", "#b2182b"))
+png(file.path(fig_dir, "fig6bc_metabric_KM.png"), width = 12, height = 5, units = "in", res = 300)
+par(mfrow = c(1, 2))
+km_plot(y_mb, group_mb, "B. METABRIC: TCGA LASSO signature")
+km_plot(y_mb, grp_mb,   "C. METABRIC: OS by ERBB2 CNA status", cols = c("grey50", "#b2182b"))
+invisible(dev.off())
+summary(coxph(y_mb ~ grp_mb))$conf.int
+```
+
+# 5. Finding 3: heatmap of the TCGA top DEGs in METABRIC
+
+```{r heatmap-metabric, fig.width = 10, fig.height = 9}
+tcga_top = tcga_degs[order(tcga_degs$padj), "gene"]
+hm_genes = head(tcga_top[tcga_top %in% rownames(mb_expr)], 50)
+mat = mb_expr[hm_genes, ]
+mat[is.na(mat)] = rowMeans(mat, na.rm = TRUE)[row(mat)][is.na(mat)]
+
+pam50 = ifelse(is.na(mb_meta$pam50) | mb_meta$pam50 == "", "Unknown", mb_meta$pam50)
+ann = data.frame(ERBB2_status = mb_meta$ERBB2_status, PAM50 = pam50)
+rownames(ann) = colnames(mat)
+pam_cols = c(Basal = "#e41a1c", Her2 = "#ff7f00", LumA = "#377eb8", LumB = "#4daf4a",
+             Normal = "#984ea3", `claudin-low` = "#a65628", NC = "grey60", Unknown = "grey90")
+ann_cols = list(ERBB2_status = c(NonAmplified = "grey80", Amplified = "#b2182b"),
+                PAM50 = pam_cols[sort(unique(pam50))])
+hm_args = list(mat, scale = "row", show_colnames = FALSE, fontsize_row = 7,
+               annotation_col = ann, annotation_colors = ann_cols,
+               breaks = seq(-3, 3, length.out = 101),
+               color = colorRampPalette(c("#2166ac", "white", "#b2182b"))(100),
+               main = "METABRIC: TCGA top 50 DEGs (row z-score)")
+do.call(pheatmap, hm_args)
+do.call(pheatmap, c(hm_args, list(filename = file.path(fig_dir, "fig6d_metabric_heatmap.png"),
+                                  width = 10, height = 9)))
+
+hc = hclust(dist(scale(t(mat))), method = "complete")
+table(Cluster = cutree(hc, k = 2), ERBB2 = mb_meta$ERBB2_status)
+```
+
+# 6. Optional: GO enrichment overlap (needs clusterProfiler)
+
+```{r go-overlap}
+if (requireNamespace("clusterProfiler", quietly = TRUE) &&
+    file.exists(file.path(table_dir, "enrichment_GO_BP_up.csv"))) {
+  library(clusterProfiler); library(org.Hs.eg.db)
+  mb_up = mb_res$gene[mb_res$adj.P.Val < padj_cutoff & mb_res$logFC > 0.5]
+  mb_dn = mb_res$gene[mb_res$adj.P.Val < padj_cutoff & mb_res$logFC < -0.5]
+  go_overlap = function(genes, tcga_file) {
+    mb_go   = as.data.frame(enrichGO(genes, universe = mb_res$gene, OrgDb = org.Hs.eg.db,
+                                     keyType = "SYMBOL", ont = "BP", pvalueCutoff = 0.05))
+    tcga_go = read.csv(file.path(table_dir, tcga_file))
+    top_t   = head(tcga_go$ID, 20)
+    c(TCGA_top20_terms_significant_in_METABRIC = sum(top_t %in% mb_go$ID),
+      METABRIC_significant_terms = nrow(mb_go))
+  }
+  go_val = rbind(Up = go_overlap(mb_up, "enrichment_GO_BP_up.csv"),
+                 Down = go_overlap(mb_dn, "enrichment_GO_BP_down.csv"))
+  print(go_val)
+  write.csv(go_val, file.path(table_dir, "table4d_metabric_GO_overlap.csv"))
+} else {
+  message("clusterProfiler or notebook 03 output not available: skipping GO overlap.")
+}
+```
+
+```{r session-info}
+sessionInfo()
+```
