@@ -24,11 +24,12 @@ bio_cellular_org_Neil/
 ├── brca_tcga_pan_can_atlas_2018/     <- cBioPortal download (NOT in git, see below)
 ├── brca_metabric/                    <- cBioPortal download (NOT in git, see below)
 ├── processed_data/                   <- intermediate .rds objects (NOT in git, recreated by the notebooks)
-├── results/
-│   ├── figures/                      <- all figures used in the report (PNG, 300 dpi)
-│   └── tables/                       <- all tables used in the report (CSV)
-└── docs/                             <- project plan and report drafts
+└── results/                          <- outputs of the notebooks (included in git)
+    ├── figures/                      <- all figures used in the report (PNG, 300 dpi)
+    └── tables/                       <- all tables used in the report (CSV)
 ```
+
+The `results/` folder is included so the figures and tables can be viewed without running the code. Running the notebooks recreates these files.
 
 ## What each notebook does
 
@@ -36,10 +37,12 @@ bio_cellular_org_Neil/
 |---|---|---|---|
 | `01_data_preparation` | raw cBioPortal files | Reads `data_mrna_seq_v2_rsem.txt`, `data_clinical_patient.txt` and `data_cna.txt`; removes genes without symbols and duplicate symbols; keeps primary tumours present in all three files; matches samples to patients (first 12 characters of the TCGA barcode); classifies ERBB2 CNA > 0 as *Amplified*, otherwise *NonAmplified*. Repeats this for METABRIC (microarray). | `processed_data/tcga_*.rds`, `processed_data/metabric_*.rds`, Table 1, Fig S1 |
 | `02_differential_expression` | `tcga_counts_matched.rds`, `tcga_metadata.rds` | Filters low-count genes; DESeq2 with design `~ ERBB2_status` (reference = NonAmplified); DEGs = padj < 0.05 and abs(log2FC) > 1; top 10 by fold change; volcano and MA plots; sensitivity analysis using high-level amplification (CNA = 2) only. | `tcga_dds.rds`, `tcga_deseq2_results.rds`, Table 2, Fig 1 |
-| `03_pathway_enrichment` | `tcga_deseq2_results.rds` | Over-representation analysis of up- and down-regulated DEGs (GO BP, KEGG, Reactome; universe = tested genes; BH correction); GSEA on the ranked list. | `enrichment_*.csv`, Fig 2 |
+| `03_pathway_enrichment` | `tcga_deseq2_results.rds` | Over-representation analysis of up- and down-regulated DEGs (GO BP, KEGG, Reactome; universe = tested genes; BH correction); GSEA on the ranked list. | `enrichment_*.csv`, Table 3, Fig 2 |
 | `04_vst_pca_heatmap` | `tcga_dds.rds` | VST; PCA coloured by ERBB2 status and PAM50; heatmap of top 50 DEGs. | `tcga_vsd.rds`, Fig 3, Fig 4 |
-| `05_lasso_cox` | `tcga_vsd.rds`, DEG list | z-scores DEG expression; 70/30 train/test split; `cv.glmnet(family = "cox", alpha = 1)`; C-index, log-rank test, Kaplan-Meier curves. | `tcga_lasso_cox_model.rds`, Table 3, Fig 5 |
-| `06_metabric_validation` | METABRIC objects, TCGA results and model | limma amplified vs non-amplified; agreement with TCGA DEGs; applies the TCGA LASSO signature to METABRIC; heatmap of TCGA top DEGs; survival by ERBB2 status. | Table 4, Fig 6 |
+| `05_lasso_cox` | `tcga_vsd.rds`, DEG list | z-scores DEG expression; 70/30 train/test split; `cv.glmnet(family = "cox", alpha = 1)`; C-index, log-rank test, Kaplan-Meier curves. | `tcga_lasso_cox_model.rds`, Table 4, Fig 5 |
+| `06_metabric_validation` | METABRIC objects, TCGA results and model | limma amplified vs non-amplified; agreement with TCGA DEGs; applies the TCGA LASSO signature to METABRIC; heatmap of TCGA top DEGs; survival by ERBB2 status. | Table 5, Fig 6 |
+
+Table and figure numbers refer to the report. CSV file names keep their original numbering: `table3_lasso_cox_genes.csv` is Table 4 in the report and `table4b_top10_in_metabric.csv` is Table 5.
 
 The notebooks must be run **in order** (01 → 06) because each one reads objects saved by the previous ones.
 
@@ -64,6 +67,8 @@ Random steps (train/test split, cross-validation, GSEA) use `set.seed(2026)` so 
 
 * **ERBB2 groups:** GISTIC 2.0 discrete CNA value > 0 (gain or amplification) = *Amplified*, as specified in the assignment brief. Low-level gains (+1) are included; notebook 02 repeats the analysis with high-level amplification only to check robustness.
 * **Counts:** cBioPortal provides RSEM-normalised values, which were rounded to integers for DESeq2 (as in the course practicals).
+* **Duplicate genes:** rows without a gene symbol were removed; where a symbol appeared more than once, the row with the highest mean expression was kept.
+* **Low-count filter:** genes were kept if they had at least 10 counts in at least 328 samples (the size of the smallest group).
 * **DEG threshold:** padj < 0.05 (Benjamini-Hochberg) and abs(log2FC) > 1.
 * **Validation platform:** METABRIC is microarray data, so limma is used instead of DESeq2, and the survival signature is applied to within-cohort z-scores.
 
